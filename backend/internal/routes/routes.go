@@ -101,10 +101,20 @@ func RegisterRoutes(router *gin.Engine, db *sql.DB, cfg config.Config) {
 }
 
 func configuredObjectStore(cfg config.Config) objectstorage.ObjectStore {
+	if gcsBucket := strings.TrimSpace(cfg.Storage.GCSBucket); gcsBucket != "" {
+		store, err := objectstorage.NewGCSStore(context.Background(), gcsBucket)
+		if err != nil {
+			slog.Error("gcs object storage disabled", "bucket", gcsBucket, "error", err)
+			return nil
+		}
+		slog.Info("object storage: google cloud storage", "bucket", gcsBucket)
+		return store
+	}
+
 	region := strings.TrimSpace(cfg.Storage.AWSRegion)
 	bucket := strings.TrimSpace(cfg.Storage.S3Bucket)
 	if region == "" && bucket == "" {
-		slog.Warn("s3 object storage not configured; file uploads will fail until AWS_REGION and AWS_S3_BUCKET are set")
+		slog.Warn("object storage not configured; file uploads will fail until GCS_BUCKET (or AWS_REGION and AWS_S3_BUCKET) is set")
 		return nil
 	}
 
