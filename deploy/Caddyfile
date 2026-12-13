@@ -1,0 +1,16 @@
+# Public entry point. Caddy obtains and renews HTTPS certificates automatically.
+# SITE_ADDRESS comes from the root .env, e.g. "mindshelf.in, www.mindshelf.in"
+# or a temporary "34-93-10-20.sslip.io" while DNS is being moved.
+{$SITE_ADDRESS} {
+	encode zstd gzip
+
+	# Go API on the same origin, so the browser never needs port 8080 or CORS.
+	# No read timeout is set: Gemini summaries and video ingestion can take a minute or more.
+	handle /api/* {
+		reverse_proxy backend:8080
+	}
+
+	handle {
+		reverse_proxy frontend:3000
+	}
+}
