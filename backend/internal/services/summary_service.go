@@ -27,20 +27,46 @@ type SummaryService struct {
 	apiKey     string
 	model      string
 	httpClient *http.Client
+	// geminiBaseURL is the Generative Language API root; tests point it at a fake server.
+	geminiBaseURL string
 }
+
+// geminiFallbackModels are tried, in order, after the configured model fails.
+// Keep them to models Google still serves: retired names (gemini-1.5/2.0/2.5-flash)
+// return 404 and turn every Gemini hiccup into a rule-based summary.
+var geminiFallbackModels = []string{"gemini-3.5-flash", "gemini-flash-latest"}
+
+// geminiRequestTimeout bounds one Gemini call. Current "thinking" Flash models
+// take roughly 9-15s for a summary and occasionally longer, so 30s was too tight.
+const geminiRequestTimeout = 60 * time.Second
 
 func NewSummaryService(db *sql.DB, apiKey string, model string) *SummaryService {
 	if strings.TrimSpace(model) == "" {
-		model = "gemini-1.5-flash"
+		model = "gemini-flash-latest"
 	}
 	return &SummaryService{
 		db:     db,
 		apiKey: strings.TrimSpace(apiKey),
 		model:  strings.TrimSpace(model),
 		httpClient: &http.Client{
-			Timeout: 30 * time.Second,
+			Timeout: geminiRequestTimeout,
 		},
+		geminiBaseURL: "https://generativelanguage.googleapis.com/v1beta",
 	}
+}
+
+// geminiModelsToTry returns the configured model followed by the fallbacks, without duplicates.
+func (s *SummaryService) geminiModelsToTry() []string {
+	models := make([]string, 0, 1+len(geminiFallbackModels))
+	seen := map[string]bool{}
+	for _, m := range append([]string{s.model}, geminiFallbackModels...) {
+		if m == "" || seen[m] {
+			continue
+		}
+		seen[m] = true
+		models = append(models, m)
+	}
+	return models
 }
 
 func (s *SummaryService) GenerateContentSummary(ctx context.Context, contentID string) (SummaryResponse, error) {
@@ -119,13 +145,12 @@ type geminiPart struct {
 
 type geminiGenerateResponse struct {
 	Candidates []struct {
-		Content geminiContent `json:"content"`
+		Content      geminiContent `json:"content"`
+		FinishReason string        `json:"finishReason"`
 	} `json:"candidates"`
 }
 
 func (s *SummaryService) callGemini(ctx context.Context, title string, contentType string, text string) (SummaryResponse, error) {
-	modelsToTry := []string{s.model, "gemini-1.5-flash", "gemini-2.0-flash", "gemini-2.5-flash"}
-
 	prompt := fmt.Sprintf(`You are Mindshelf AI, an intelligent memory and summarization engine.
 Summarize the following %s content concisely.
 
@@ -146,8 +171,10 @@ TAKEAWAYS:
 			{Role: "user", Parts: []geminiPart{{Text: prompt}}},
 		},
 		GenerationConfig: geminiGenerationConfig{
-			Temperature:     0.2,
-			MaxOutputTokens: 1024,
+			Temperature: 0.2,
+			// Thinking models spend part of this budget on hidden reasoning
+			// (~400-500 tokens for a short summary); 1024 risked an empty reply.
+			MaxOutputTokens: 2048,
 		},
 	}
 
@@ -156,39 +183,61 @@ TAKEAWAYS:
 		return SummaryResponse{}, err
 	}
 
-	for _, modelName := range modelsToTry {
-		endpoint := fmt.Sprintf("https://generativelanguage.googleapis.com/v1beta/models/%s:generateContent", modelName)
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes))
+	for _, modelName := range s.geminiModelsToTry() {
+		if err := ctx.Err(); err != nil {
+			return SummaryResponse{}, err
+		}
+		started := time.Now()
+		rawText, err := s.generateWithModel(ctx, modelName, bodyBytes)
 		if err != nil {
+			slog.Warn("gemini summary attempt failed", "model", modelName, "elapsed", time.Since(started).Round(time.Millisecond), "err", err)
 			continue
 		}
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("x-goog-api-key", s.apiKey)
-
-		resp, err := s.httpClient.Do(req)
-		if err != nil {
-			continue
-		}
-		defer resp.Body.Close()
-
-		if resp.StatusCode != http.StatusOK {
-			respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
-			slog.Warn("gemini returned non-200", "model", modelName, "status", resp.StatusCode, "body", string(respBody))
-			continue
-		}
-
-		var decoded geminiGenerateResponse
-		if err := json.NewDecoder(resp.Body).Decode(&decoded); err != nil {
-			continue
-		}
-
-		if len(decoded.Candidates) > 0 && len(decoded.Candidates[0].Content.Parts) > 0 {
-			rawText := decoded.Candidates[0].Content.Parts[0].Text
-			return parseGeminiOutput(rawText)
-		}
+		return parseGeminiOutput(rawText)
 	}
 
 	return SummaryResponse{}, errors.New("all gemini model attempts failed")
+}
+
+// generateWithModel makes one generateContent call and returns the reply text.
+// Every way it can fail comes back as an error so the caller can log it.
+func (s *SummaryService) generateWithModel(ctx context.Context, modelName string, body []byte) (string, error) {
+	endpoint := fmt.Sprintf("%s/models/%s:generateContent", s.geminiBaseURL, modelName)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+	if err != nil {
+		return "", fmt.Errorf("build request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("x-goog-api-key", s.apiKey)
+
+	resp, err := s.httpClient.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("request: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+		return "", fmt.Errorf("status %d: %s", resp.StatusCode, strings.TrimSpace(string(respBody)))
+	}
+
+	var decoded geminiGenerateResponse
+	if err := json.NewDecoder(resp.Body).Decode(&decoded); err != nil {
+		return "", fmt.Errorf("decode response: %w", err)
+	}
+	if len(decoded.Candidates) == 0 {
+		return "", errors.New("no candidates in response")
+	}
+
+	candidate := decoded.Candidates[0]
+	var text strings.Builder
+	for _, part := range candidate.Content.Parts {
+		text.WriteString(part.Text)
+	}
+	if strings.TrimSpace(text.String()) == "" {
+		return "", fmt.Errorf("empty reply (finishReason=%s)", candidate.FinishReason)
+	}
+	return text.String(), nil
 }
 
 func parseGeminiOutput(raw string) (SummaryResponse, error) {
