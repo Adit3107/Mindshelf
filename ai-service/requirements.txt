@@ -15,6 +15,9 @@ sentence-transformers==5.1.1
 peft==0.22.0
 yt-dlp>=2024.8.6
 faster-whisper>=1.0.0
+# faster-whisper 1.2.1 calls av.open(..., metadata_errors=...), which PyAV 17+ no
+# longer accepts; the error is swallowed and every transcription returns nothing.
+av==16.1.0
 rapidocr-onnxruntime>=1.2.3
 opencv-python>=4.8.0
 

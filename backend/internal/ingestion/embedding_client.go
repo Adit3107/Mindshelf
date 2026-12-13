@@ -16,6 +16,11 @@ import (
 const (
 	DefaultEmbeddingDimension = 256
 	MaxEmbeddingBatchSize     = 128
+	// EmbeddingRequestBatchSize is how many chunks ingestion sends per request.
+	// The embedding model runs on CPU: on the 2-vCPU production VM 16 chunks take
+	// ~18s while 128 take ~157s, past the HTTP client timeout below, so long
+	// articles failed. Small batches also keep the concurrent workers busy.
+	EmbeddingRequestBatchSize = 16
 	EmbeddingInputDocument    = "document"
 	EmbeddingInputQuery       = "query"
 )

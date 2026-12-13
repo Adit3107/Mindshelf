@@ -80,7 +80,7 @@ class YouTubeTranscriptTests(unittest.TestCase):
 
         self.assertTrue(got.success)
         self.assertEqual(got.transcript_text, "Namaste")
-        self.assertEqual(got.metadata["transcription_method"], "faster-whisper")
+        self.assertEqual(got.metadata["transcription_method"], "faster-whisper+rapidocr")
         whisper.assert_called_once_with("https://www.youtube.com/shorts/missing")
 
     def test_short_with_empty_caption_track_falls_back_to_whisper(self):

@@ -14,6 +14,13 @@ from app.services.video_ocr import extract_video_ocr
 logger = logging.getLogger(__name__)
 
 DEFAULT_WHISPER_MODEL = os.getenv("WHISPER_MODEL", "tiny")
+
+# One media file feeds both Whisper (audio) and RapidOCR (frames). YouTube no
+# longer serves combined video+audio files at most sizes, so the old
+# "best[height<=720]" matched nothing and frame OCR never ran. Prefer separate
+# video and audio streams merged by ffmpeg, then fall back to a combined file
+# (Instagram and Facebook usually serve those).
+MEDIA_DOWNLOAD_FORMAT = "bv*[height<=720]+ba/b[height<=720]/bv*+ba/b"
 _whisper_model_instance = None
 
 
@@ -34,7 +41,8 @@ def extract_reel(url: str, platform: str = "") -> ReelExtractionResponse:
     with tempfile.TemporaryDirectory() as tmpdir:
         output_template = os.path.join(tmpdir, "media.%(ext)s")
         ydl_opts = {
-            "format": "best[height<=720]/best[ext=mp4]/best",
+            "format": MEDIA_DOWNLOAD_FORMAT,
+            "merge_output_format": "mp4",
             "outtmpl": output_template,
             "quiet": True,
             "no_warnings": True,
@@ -198,7 +206,8 @@ def _download_and_process_media(
     with tempfile.TemporaryDirectory() as tmpdir:
         output_template = os.path.join(tmpdir, "media.%(ext)s")
         download_opts = {
-            "format": "best[height<=720]/best[ext=mp4]/best",
+            "format": MEDIA_DOWNLOAD_FORMAT,
+            "merge_output_format": "mp4",
             "outtmpl": output_template,
             "quiet": True,
             "no_warnings": True,
@@ -300,6 +309,19 @@ def _transcribe_file_with_whisper(file_path: str) -> list[TranscriptSegment]:
         print(f"[WHISPER] Transcription error: {exc}", flush=True)
         logger.warning("whisper transcription failed for %s: %s", file_path, exc)
         return []
+
+
+def transcribe_media_url(url: str) -> list[TranscriptSegment]:
+    """Download a short video once; return its speech fused with on-screen text.
+
+    Many Shorts and reels are music with text overlays: Whisper alone finds no
+    real speech there, so the frames carry the content.
+    """
+    ydl_cls = _get_yt_dlp()
+    if ydl_cls is None:
+        return []
+    audio_segments, ocr_segments = _download_and_process_media(url, ydl_cls)
+    return fuse_audio_and_ocr(audio_segments, ocr_segments)
 
 
 def transcribe_audio_url(url: str) -> list[TranscriptSegment]:
