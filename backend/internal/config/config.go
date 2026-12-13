@@ -33,6 +33,8 @@ type RAGConfig struct {
 type StorageConfig struct {
 	AWSRegion string
 	S3Bucket  string
+	// GCSBucket selects Google Cloud Storage instead of S3 when set.
+	GCSBucket string
 }
 
 func Load() Config {
@@ -64,6 +66,7 @@ func Load() Config {
 		Storage: StorageConfig{
 			AWSRegion: os.Getenv("AWS_REGION"),
 			S3Bucket:  os.Getenv("AWS_S3_BUCKET"),
+			GCSBucket: os.Getenv("GCS_BUCKET"),
 		},
 	}
 }
