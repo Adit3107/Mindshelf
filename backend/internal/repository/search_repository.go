@@ -115,7 +115,11 @@ func (r *SearchRepository) KeywordSearch(ctx context.Context, filters SearchFilt
 	args = append(args, offset)
 
 	document := `setweight(to_tsvector('english', COALESCE(NULLIF(c.name, ''), c.title) || ' ' || c.title || ' ' || c.description), 'A') || to_tsvector('english', cc.text)`
-	tsQuery := `plainto_tsquery('english', $1)`
+	// Match ANY of the query's words, not all of them: plainto_tsquery ANDs every
+	// lexeme, so natural questions ("how do I pay less tax on my salary") almost
+	// never match. Rewriting its & operators to | keeps the same stemming and
+	// stop-word removal, and ts_rank_cd still ranks chunks with more matches higher.
+	tsQuery := `replace(plainto_tsquery('english', $1)::text, ' & ', ' | ')::tsquery`
 
 	return r.queryResults(ctx, fmt.Sprintf(`
 		SELECT

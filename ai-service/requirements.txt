@@ -10,6 +10,9 @@ pytesseract==0.3.13
 Pillow==11.3.0
 youtube-transcript-api==1.2.4
 sentence-transformers==5.1.1
+# Required by jina-embeddings-v5-text-nano's remote code; without it the
+# service silently falls back to hash embeddings (ALLOW_HASH_EMBEDDINGS=true).
+peft==0.22.0
 yt-dlp>=2024.8.6
 faster-whisper>=1.0.0
 rapidocr-onnxruntime>=1.2.3
