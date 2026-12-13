@@ -78,7 +78,7 @@ func (r *SearchRepository) SemanticSearch(ctx context.Context, filters SearchFil
 	offsetPlaceholder := len(args) + 1
 	args = append(args, offset)
 
-	return r.queryResults(ctx, fmt.Sprintf(`
+	return r.queryVectorResults(ctx, fmt.Sprintf(`
 		SELECT
 			c.id,
 			cc.id,
@@ -120,6 +120,11 @@ func (r *SearchRepository) KeywordSearch(ctx context.Context, filters SearchFilt
 	// never match. Rewriting its & operators to | keeps the same stemming and
 	// stop-word removal, and ts_rank_cd still ranks chunks with more matches higher.
 	tsQuery := `replace(plainto_tsquery('english', $1)::text, ' & ', ' | ')::tsquery`
+	// With OR matching, ts_rank_cd alone rewards repetition: a long chunk that
+	// says "rain" ten times outranked a short one containing every query word.
+	// Rank first by how many distinct query terms a chunk contains, then by
+	// density squashed into [0,1) (normalization 32) to break ties.
+	matchedTerms := fmt.Sprintf(`(SELECT count(*) FROM unnest(string_to_array(plainto_tsquery('english', $1)::text, ' & ')) AS term(q) WHERE %s @@ term.q::tsquery)`, document)
 
 	return r.queryResults(ctx, fmt.Sprintf(`
 		SELECT
@@ -131,7 +136,7 @@ func (r *SearchRepository) KeywordSearch(ctx context.Context, filters SearchFilt
 			c.source_url,
 			c.thumbnail_url,
 			cc.text,
-			ts_rank_cd(%s, %s) AS score,
+			%s + ts_rank_cd(%s, %s, 32) AS score,
 			cc.page_index,
 			cc.start_seconds,
 			cc.end_seconds,
@@ -145,7 +150,7 @@ func (r *SearchRepository) KeywordSearch(ctx context.Context, filters SearchFilt
 			%s
 		ORDER BY score DESC, c.created_at DESC
 		LIMIT $%d OFFSET $%d
-	`, document, tsQuery, tagsSubquery(), document, tsQuery, whereSQL, limitPlaceholder, offsetPlaceholder), args...)
+	`, matchedTerms, document, tsQuery, tagsSubquery(), document, tsQuery, whereSQL, limitPlaceholder, offsetPlaceholder), args...)
 }
 
 func (r *SearchRepository) ContentChunks(ctx context.Context, filters SearchFilters, limit int) ([]ChunkSearchResult, error) {
@@ -240,8 +245,42 @@ func (r *SearchRepository) ContentMetadata(ctx context.Context, userID string, c
 	return result, nil
 }
 
+// hnswSearchSettings are applied, transaction-locally, before a vector query.
+// The search filters by user, space, type and tags after the index finds the
+// nearest chunks; without iterative scan a query could stop at ef_search
+// candidates that all belong to other users and return too few results.
+// strict_order keeps results exactly ordered by distance.
+var hnswSearchSettings = []string{
+	"SET LOCAL hnsw.iterative_scan = strict_order",
+	"SET LOCAL hnsw.ef_search = 100",
+}
+
+// queryVectorResults runs a vector query in a short read-only transaction so
+// SET LOCAL applies to it alone (safe behind Neon's transaction pooler).
+func (r *SearchRepository) queryVectorResults(ctx context.Context, query string, args ...any) ([]ChunkSearchResult, error) {
+	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	for _, setting := range hnswSearchSettings {
+		if _, err := tx.ExecContext(ctx, setting); err != nil {
+			return nil, fmt.Errorf("apply vector search setting %q: %w", setting, err)
+		}
+	}
+	results, err := scanResults(tx.QueryContext(ctx, query, args...))
+	if err != nil {
+		return nil, err
+	}
+	return results, tx.Commit()
+}
+
 func (r *SearchRepository) queryResults(ctx context.Context, query string, args ...any) ([]ChunkSearchResult, error) {
-	rows, err := r.db.QueryContext(ctx, query, args...)
+	return scanResults(r.db.QueryContext(ctx, query, args...))
+}
+
+func scanResults(rows *sql.Rows, err error) ([]ChunkSearchResult, error) {
 	if err != nil {
 		return nil, err
 	}
