@@ -114,6 +114,35 @@ class ReelServiceTests(unittest.TestCase):
         self.assertEqual(len(res.transcript), 1)
         self.assertIn("goroutines and channels", res.transcript[0].text)
 
+    def test_transcribe_media_url_returns_screen_text_for_silent_short(self):
+        ocr = [reels.TranscriptSegment(start_seconds=1.5, end_seconds=3.0, text="The Sun is a star.")]
+        with patch.object(reels, "_get_yt_dlp", return_value=FakeReelYDL), \
+                patch.object(reels, "_download_and_process_media", return_value=([], ocr)) as download:
+            got = reels.transcribe_media_url("https://www.youtube.com/shorts/abc")
+
+        download.assert_called_once()
+        self.assertEqual(len(got), 1)
+        self.assertIn("The Sun is a star.", got[0].text)
+
+    def test_media_download_requests_merged_video_and_audio(self):
+        # YouTube rarely serves combined files now: the format must allow
+        # separate streams merged by ffmpeg, with a combined-file fallback.
+        self.assertTrue(reels.MEDIA_DOWNLOAD_FORMAT.startswith("bv*[height<=720]+ba"))
+        self.assertTrue(reels.MEDIA_DOWNLOAD_FORMAT.endswith("/b"))
+
+        captured = []
+
+        class CapturingYDL(FakeReelYDL):
+            def __init__(self, opts):
+                captured.append(opts)
+                super().__init__(opts)
+
+        with patch.object(reels, "_transcribe_audio_with_whisper", return_value=[]):
+            reels._download_and_process_media("https://www.youtube.com/shorts/abc", CapturingYDL)
+
+        self.assertEqual(captured[0]["format"], reels.MEDIA_DOWNLOAD_FORMAT)
+        self.assertEqual(captured[0]["merge_output_format"], "mp4")
+
     def test_rejects_empty_url(self):
         res = reels.extract_reel("")
         self.assertFalse(res.success)

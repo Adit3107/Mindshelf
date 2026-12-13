@@ -322,26 +322,25 @@ func (s *IngestionService) runIngestion(ctx context.Context, input runIngestionI
 
 	content, err := s.contentRepo.Create(contentToCreate)
 	if err != nil {
+		s.discardFailedIngestion(ctx, "", input.storedFile)
 		return IngestResult{}, err
 	}
 
 	ingestionID, err := s.ingestionRepo.CreatePending(ctx, content.ID)
 	if err != nil {
+		s.discardFailedIngestion(ctx, content.ID, input.storedFile)
 		return IngestResult{}, err
 	}
 	if err := s.ingestionRepo.MarkProcessing(ctx, ingestionID); err != nil {
+		s.discardFailedIngestion(ctx, content.ID, input.storedFile)
 		return IngestResult{}, err
 	}
 	slog.Info("ingestion processing", "content_id", content.ID, "ingestion_id", ingestionID, "content_type", input.contentType)
 	markFailed := func(stage string, cause error) {
-		// Cancellation must not leave a record stuck in processing. Use a short
-		// independent deadline only for recording the failure, never extraction.
-		failureCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-		defer cancel()
-		if persistErr := s.ingestionRepo.MarkFailed(failureCtx, ingestionID, cause.Error()); persistErr != nil {
-			slog.Error("ingestion failure status could not be saved", "ingestion_id", ingestionID, "error", persistErr)
-		}
-		slog.Error("ingestion failed", "ingestion_id", ingestionID, "stage", stage, "error", cause.Error())
+		slog.Error("ingestion failed", "ingestion_id", ingestionID, "content_id", content.ID, "stage", stage, "error", cause.Error())
+		// The caller gets the error in the response, so keep nothing behind: a
+		// failed item would otherwise sit in the user's library with no text.
+		s.discardFailedIngestion(ctx, content.ID, input.storedFile)
 	}
 
 	extracted, err := input.extractor.Extract(ctx, input.extractInput)
@@ -389,6 +388,27 @@ func (s *IngestionService) runIngestion(ctx context.Context, input runIngestionI
 		ContentType: input.contentType,
 		ChunkCount:  len(chunks),
 	}, nil
+}
+
+// discardFailedIngestion removes what a failed ingestion created: the content
+// row (its ingestion records and chunks cascade with it) and the uploaded file.
+// Cleanup errors are logged, not returned, so the caller still reports the
+// original failure.
+func (s *IngestionService) discardFailedIngestion(ctx context.Context, contentID string, storedFile *storedFileMetadata) {
+	// Run even if the request was cancelled, with its own short deadline.
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+
+	if contentID != "" && s.contentRepo != nil {
+		if err := s.contentRepo.Delete(contentID); err != nil && !errors.Is(err, repository.ErrNotFound) {
+			slog.Error("failed ingestion content could not be removed", "content_id", contentID, "error", err)
+		}
+	}
+	if storedFile != nil && strings.TrimSpace(storedFile.Key) != "" && s.objectStore != nil {
+		if err := s.objectStore.DeleteObject(cleanupCtx, storedFile.Key); err != nil {
+			slog.Error("failed ingestion file could not be removed", "key", storedFile.Key, "error", err)
+		}
+	}
 }
 
 func applyStoredFileMetadata(content *models.Content, storedFile *storedFileMetadata) {
@@ -454,7 +474,7 @@ func (s *IngestionService) embedChunks(ctx context.Context, chunks []ingestion.C
 		return ingestion.ErrEmbeddingFailed
 	}
 
-	batches := chunkEmbeddingBatches(chunks, ingestion.MaxEmbeddingBatchSize)
+	batches := chunkEmbeddingBatches(chunks, ingestion.EmbeddingRequestBatchSize)
 	if len(batches) == 0 {
 		return ingestion.ErrEmptyContent
 	}

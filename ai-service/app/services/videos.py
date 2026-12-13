@@ -93,9 +93,9 @@ def _is_youtube_shorts_url(url: str) -> bool:
 
 
 def _transcribe_youtube_short(url: str) -> list[TranscriptSegment]:
-    from app.services.reels import transcribe_audio_url
+    from app.services.reels import transcribe_media_url
 
-    return transcribe_audio_url(url)
+    return transcribe_media_url(url)
 
 
 def _short_whisper_fallback(url: str) -> YouTubeTranscriptResponse | None:
@@ -109,7 +109,7 @@ def _short_whisper_fallback(url: str) -> YouTubeTranscriptResponse | None:
 
     title, title_metadata = _youtube_oembed_title(url)
     metadata = {
-        "transcription_method": "faster-whisper",
+        "transcription_method": "faster-whisper+rapidocr",
         "transcript_word_count": str(len(transcript_text.split())),
     }
     metadata.update(title_metadata)
